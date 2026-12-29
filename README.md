@@ -1,3 +1,39 @@
+# React frontend and Flask API
+
+The web interface is built with React, Vite and React Router. Flask remains the backend for session authentication, the SQLite user store, the AI chat endpoint, password recovery, premium status and Socket.IO message reporting. The React app uses same-origin requests and the existing Flask session cookie, so the frontend does not manage passwords or authentication tokens itself.
+
+## Run locally
+
+1. Install the Python dependencies: `pip install -r requirements.txt`.
+2. Install frontend dependencies: `npm install --prefix frontend`.
+3. Start Flask in one terminal: `python app.py`.
+4. Start Vite in another terminal: `npm run dev --prefix frontend`.
+5. Open `http://localhost:5173`.
+
+Vite proxies the API and Socket.IO requests to Flask at `http://127.0.0.1:8000`. If Flask uses a different port, update the proxy targets in `frontend/vite.config.js`.
+
+## Production build
+
+Run `npm install --prefix frontend && npm run build --prefix frontend` as part of the Render build command, alongside `pip install -r requirements.txt`. The generated `frontend/dist` directory is served by Flask. A suitable Render build command is:
+
+```sh
+pip install -r requirements.txt && npm install --prefix frontend && npm run build --prefix frontend
+```
+
+Keep the existing Gunicorn start command and configure a persistent disk for SQLite. Do not store the production database inside an ephemeral deployment directory.
+
+## Frontend routes
+
+- `/` — landing page
+- `/login.html` and `/register.html` — account access
+- `/password.html` and `/reset-password` — password recovery
+- `/chat.html` — authenticated AI chat
+- `/resources.html`, `/community.html`, `/sound.html` — supporting pages
+
+The old template files remain in the repository during the migration as a reference and rollback path. Flask API endpoints remain available and are not replaced by client-side authentication.
+
+---
+
 
 
 ---
