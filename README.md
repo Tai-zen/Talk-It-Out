@@ -171,3 +171,32 @@ This isn’t therapy. But it’s therapy-adjacent — a gentle step toward heali
 
 ---
 
+
+
+## React frontend
+
+The web interface is being migrated to React with Vite. The frontend source lives in `frontend/`; Vite builds the production bundle into `static/react/`, which Flask serves for the existing page routes.
+
+### Build locally
+
+```bash
+npm install --prefix frontend
+npm run dev --prefix frontend
+```
+
+For a production build:
+
+```bash
+npm install --prefix frontend
+npm run build --prefix frontend
+```
+
+### Render deployment
+
+Update the Render build command to:
+
+```bash
+npm install --prefix frontend && npm run build --prefix frontend && pip install -r requirements.txt
+```
+
+Keep the existing Gunicorn start command and all Flask environment variables. The React build must complete before Gunicorn starts, because Flask serves `static/react/index.html`. Continue using persistent storage for `DATABASE_PATH` so existing accounts and conversations are retained.
