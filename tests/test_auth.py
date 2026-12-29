@@ -70,6 +70,31 @@ class AuthenticationTests(unittest.TestCase):
             ).fetchone()["password_hash"]
         self.assertTrue(check_password_hash(stored, legacy_password))
 
+    def test_password_reset_token_changes_password_and_cannot_be_reused(self):
+        self.register()
+        with application.get_db_connection() as conn:
+            user = conn.execute(
+                "SELECT email, password_hash FROM users WHERE email = ?",
+                ("test@example.com",),
+            ).fetchone()
+        token = application.password_reset_serializer.dumps(
+            {"email": user["email"], "password_hash": user["password_hash"]},
+            salt="talk-it-out-password-reset",
+        )
+        response = self.client.post("/reset-password", json={
+            "token": token, "password": "BrandNewPass456",
+        })
+        self.assertEqual(response.status_code, 200)
+        reused = self.client.post("/reset-password", json={
+            "token": token, "password": "AnotherNewPass789",
+        })
+        self.assertEqual(reused.status_code, 400)
+        self.client.get("/logout")
+        login = self.client.post("/login", json={
+            "username": "test@example.com", "password": "BrandNewPass456",
+        })
+        self.assertEqual(login.status_code, 200)
+
     def test_chat_requires_authentication(self):
         response = self.client.post("/chat.html", json={"msg": "Hello"})
         self.assertEqual(response.status_code, 401)
