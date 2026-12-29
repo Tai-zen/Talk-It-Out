@@ -27,8 +27,19 @@ BASE_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
 PREMIUM_MODEL = os.getenv("OPENROUTER_PREMIUM_MODEL", "openai/gpt-4o")
 DAILY_CHAT_LIMIT = int(os.getenv("DAILY_CHAT_LIMIT", "10"))
 MAX_MESSAGE_LENGTH = 4000
+FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 
 app = Flask(__name__)
+
+def frontend_app():
+    if not os.path.isfile(os.path.join(FRONTEND_DIST, "index.html")):
+        return "React frontend has not been built. Run: npm install --prefix frontend && npm run build --prefix frontend", 503
+    return send_from_directory(FRONTEND_DIST, "index.html")
+
+@app.route("/assets/<path:filename>")
+def frontend_asset(filename):
+    return send_from_directory(os.path.join(FRONTEND_DIST, "assets"), filename)
+
 secret_key = os.getenv("FLASK_SECRET_KEY")
 if not secret_key:
     secret_key = secrets.token_urlsafe(48)
@@ -136,7 +147,7 @@ def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if not session.get("user_id"):
-            if request.is_json or (request.path == "/chat.html" and request.method == "POST"):
+            if request.is_json or request.path in ("/chat.html", "/premium_status"):
                 return jsonify(status="error", error="Your session has expired. Please log in again."), 401
             return redirect(url_for("login_page"))
         return view(*args, **kwargs)
@@ -182,13 +193,11 @@ def add_security_headers(response):
 @app.route("/")
 @app.route("/index.html")
 def home():
-    return render_template("index.html")
+    return frontend_app()
 
 @app.route("/login.html", methods=["GET"])
 def login_page():
-    if session.get("user_id"):
-        return redirect(url_for("chat"))
-    return render_template("login.html")
+    return frontend_app()
 
 @app.route("/login", methods=["POST"])
 def login_submit():
@@ -212,9 +221,7 @@ def login_submit():
 
 @app.route("/register.html", methods=["GET"])
 def register_page():
-    if session.get("user_id"):
-        return redirect(url_for("chat"))
-    return render_template("register.html")
+    return frontend_app()
 
 @app.route("/register", methods=["POST"])
 def register_submit():
@@ -256,7 +263,7 @@ def serve_config():
 
 @app.route("/password.html")
 def password_page():
-    return render_template("password.html")
+    return frontend_app()
 
 @app.route("/forgot-password", methods=["POST"])
 def forgot_password():
@@ -310,16 +317,7 @@ def forgot_password():
 
 @app.route("/reset-password", methods=["GET"])
 def reset_password_page():
-    token = request.args.get("token", "")
-    valid = False
-    try:
-        data = password_reset_serializer.loads(token, salt="talk-it-out-password-reset", max_age=3600)
-        with get_db_connection() as conn:
-            user = conn.execute("SELECT password_hash FROM users WHERE email = ? COLLATE NOCASE", (data.get("email"),)).fetchone()
-        valid = bool(user and user["password_hash"] == data.get("password_hash"))
-    except (BadSignature, SignatureExpired, AttributeError, TypeError):
-        valid = False
-    return render_template("reset_password.html", token=token, valid=valid)
+    return frontend_app()
 
 @app.route("/reset-password", methods=["POST"])
 def reset_password_submit():
@@ -429,7 +427,7 @@ def openrouter_chat(messages, model):
 @login_required
 def chat():
     if request.method == "GET":
-        return render_template("chat.html", username=session.get("username"))
+        return frontend_app()
     payload = request.get_json(silent=True) or {}
     user_input = (payload.get("msg") or "").strip()
     if not user_input:
@@ -486,17 +484,17 @@ def chat():
 @app.route("/community.html")
 @login_required
 def community():
-    return render_template("community.html", username=session.get("username"))
+    return frontend_app()
 
 @app.route("/sound.html")
 @login_required
 def sound():
-    return render_template("sound.html", username=session.get("username"))
+    return frontend_app()
 
 @app.route("/resources.html")
 @login_required
 def resources():
-    return render_template("resources.html", username=session.get("username"))
+    return frontend_app()
 
 @socketio.on("connect")
 def socket_connect(auth=None):
