@@ -182,13 +182,13 @@ def add_security_headers(response):
 @app.route("/")
 @app.route("/index.html")
 def home():
-    return render_template("index.html")
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/login.html", methods=["GET"])
 def login_page():
     if session.get("user_id"):
         return redirect(url_for("chat"))
-    return render_template("login.html")
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/login", methods=["POST"])
 def login_submit():
@@ -214,7 +214,7 @@ def login_submit():
 def register_page():
     if session.get("user_id"):
         return redirect(url_for("chat"))
-    return render_template("register.html")
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/register", methods=["POST"])
 def register_submit():
@@ -319,7 +319,7 @@ def reset_password_page():
         valid = bool(user and user["password_hash"] == data.get("password_hash"))
     except (BadSignature, SignatureExpired, AttributeError, TypeError):
         valid = False
-    return render_template("reset_password.html", token=token, valid=valid)
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/reset-password", methods=["POST"])
 def reset_password_submit():
@@ -429,7 +429,7 @@ def openrouter_chat(messages, model):
 @login_required
 def chat():
     if request.method == "GET":
-        return render_template("chat.html", username=session.get("username"))
+        return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
     payload = request.get_json(silent=True) or {}
     user_input = (payload.get("msg") or "").strip()
     if not user_input:
@@ -483,20 +483,25 @@ def chat():
         app.logger.exception("Chat generation failed")
         return jsonify(error="Something went wrong while preparing a response. Please try again."), 503
 
+@app.route("/into.html")
+@app.route("/game.html")
+def public_react_pages():
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
+
 @app.route("/community.html")
 @login_required
 def community():
-    return render_template("community.html", username=session.get("username"))
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/sound.html")
 @login_required
 def sound():
-    return render_template("sound.html", username=session.get("username"))
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/resources.html")
 @login_required
 def resources():
-    return render_template("resources.html", username=session.get("username"))
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @socketio.on("connect")
 def socket_connect(auth=None):
