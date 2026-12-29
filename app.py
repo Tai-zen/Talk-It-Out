@@ -147,7 +147,7 @@ def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if not session.get("user_id"):
-            if request.is_json or (request.path == "/chat.html" and request.method == "POST"):
+            if request.is_json or request.path in ("/chat.html", "/premium_status"):
                 return jsonify(status="error", error="Your session has expired. Please log in again."), 401
             return redirect(url_for("login_page"))
         return view(*args, **kwargs)
