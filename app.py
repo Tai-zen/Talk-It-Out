@@ -2,7 +2,9 @@ import base64
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
+from email.message import EmailMessage
 from datetime import datetime, timezone
 from functools import wraps
 from contextlib import contextmanager
@@ -12,6 +14,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from flask_socketio import SocketIO, emit, join_room
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -31,6 +34,7 @@ if not secret_key:
     secret_key = secrets.token_urlsafe(48)
     app.logger.warning("FLASK_SECRET_KEY is unset. Sessions reset whenever the app restarts.")
 app.secret_key = secret_key
+password_reset_serializer = URLSafeTimedSerializer(secret_key)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -253,6 +257,91 @@ def serve_config():
 @app.route("/password.html")
 def password_page():
     return render_template("password.html")
+
+@app.route("/forgot-password", methods=["POST"])
+def forgot_password():
+    payload = request.get_json(silent=True) or {}
+    email = (payload.get("email") or request.form.get("email") or "").strip().lower()
+    if not email:
+        return jsonify(status="error", message="Enter your email address."), 400
+
+    with get_db_connection() as conn:
+        user = conn.execute("SELECT email, password_hash FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone()
+
+    if user:
+        smtp_host = os.getenv("SMTP_HOST")
+        smtp_user = os.getenv("SMTP_USER")
+        smtp_password = os.getenv("SMTP_PASSWORD")
+        sender = os.getenv("SMTP_FROM", smtp_user or "")
+        if not all((smtp_host, smtp_user, smtp_password, sender)):
+            app.logger.error("Password reset requested but SMTP is not configured.")
+            return jsonify(status="error", message="Password reset email is temporarily unavailable. Please contact support."), 503
+
+        token = password_reset_serializer.dumps(
+            {"email": user["email"], "password_hash": user["password_hash"]},
+            salt="talk-it-out-password-reset",
+        )
+        reset_url = url_for("reset_password_page", token=token, _external=True)
+        message = EmailMessage()
+        message["Subject"] = "Reset your Talk It Out password"
+        message["From"] = sender
+        message["To"] = user["email"]
+        message.set_content(
+            "We received a request to reset your Talk It Out password. "
+            "Open this link within 1 hour to choose a new password:\\n\\n"
+            f"{reset_url}\\n\\nIf you did not request this, you can ignore this email."
+        )
+        try:
+            port = int(os.getenv("SMTP_PORT", "587"))
+            if port == 465:
+                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as smtp:
+                    smtp.login(smtp_user, smtp_password)
+                    smtp.send_message(message)
+            else:
+                with smtplib.SMTP(smtp_host, port, timeout=15) as smtp:
+                    smtp.starttls()
+                    smtp.login(smtp_user, smtp_password)
+                    smtp.send_message(message)
+        except (OSError, smtplib.SMTPException):
+            app.logger.exception("Could not send password reset email")
+            return jsonify(status="error", message="Password reset email could not be sent. Please try again later."), 503
+
+    return jsonify(status="success", message="If an account exists for that email, a password reset link has been sent.")
+
+@app.route("/reset-password", methods=["GET"])
+def reset_password_page():
+    token = request.args.get("token", "")
+    valid = False
+    try:
+        data = password_reset_serializer.loads(token, salt="talk-it-out-password-reset", max_age=3600)
+        with get_db_connection() as conn:
+            user = conn.execute("SELECT password_hash FROM users WHERE email = ? COLLATE NOCASE", (data.get("email"),)).fetchone()
+        valid = bool(user and user["password_hash"] == data.get("password_hash"))
+    except (BadSignature, SignatureExpired, AttributeError, TypeError):
+        valid = False
+    return render_template("reset_password.html", token=token, valid=valid)
+
+@app.route("/reset-password", methods=["POST"])
+def reset_password_submit():
+    payload = request.get_json(silent=True) or {}
+    token = payload.get("token", "")
+    new_password = payload.get("password", "")
+    if not isinstance(new_password, str) or len(new_password) < 8:
+        return jsonify(status="error", message="Use a password with at least 8 characters."), 400
+    try:
+        data = password_reset_serializer.loads(token, salt="talk-it-out-password-reset", max_age=3600)
+    except (BadSignature, SignatureExpired):
+        return jsonify(status="error", message="This reset link is invalid or has expired. Request a new one."), 400
+
+    with get_db_connection() as conn:
+        user = conn.execute("SELECT id, password_hash FROM users WHERE email = ? COLLATE NOCASE", (data.get("email"),)).fetchone()
+        if not user or user["password_hash"] != data.get("password_hash"):
+            return jsonify(status="error", message="This reset link has already been used or is no longer valid."), 400
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (generate_password_hash(new_password), user["id"]),
+        )
+    return jsonify(status="success", message="Your password has been updated. You can now sign in.")
 
 @app.route("/premium_status")
 @login_required
