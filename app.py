@@ -5,6 +5,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timezone
 from functools import wraps
+from contextlib import contextmanager
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
@@ -52,12 +53,20 @@ cipher = _build_cipher()
 def now_utc():
     return datetime.now(timezone.utc).isoformat()
 
+@contextmanager
 def get_db_connection():
     conn = sqlite3.connect(DATABASE, timeout=20)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 20000")
-    return conn
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 20000")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def init_db():
     os.makedirs(os.path.dirname(DATABASE) or ".", exist_ok=True)
@@ -284,6 +293,15 @@ def reserve_chat_credit(user_id):
         )
         return count, bool(user["is_premium"])
 
+def refund_chat_credit(user_id):
+    today = datetime.now().date().isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE users SET daily_chat_count = CASE WHEN daily_chat_count > 0 THEN daily_chat_count - 1 ELSE 0 END "
+            "WHERE id = ? AND last_chat_date = ?",
+            (user_id, today),
+        )
+
 def detect_urgent_risk(message):
     text = message.lower()
     indicators = (
@@ -368,9 +386,11 @@ def chat():
         save_chat_entry(user_id, reply, "assistant", model)
         return jsonify(reply=reply, chat_count=count, chat_limit=DAILY_CHAT_LIMIT)
     except requests.RequestException:
+        refund_chat_credit(user_id)
         app.logger.exception("OpenRouter request failed")
         return jsonify(error="I couldn't reach the AI service just now. Please try again shortly."), 503
     except Exception:
+        refund_chat_credit(user_id)
         app.logger.exception("Chat generation failed")
         return jsonify(error="Something went wrong while preparing a response. Please try again."), 503
 
