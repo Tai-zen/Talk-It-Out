@@ -1,8 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+const root = dirname(fileURLToPath(import.meta.url));
 export default defineConfig({
   plugins: [react()],
   base: '/static/react/',
-  build: { outDir: resolve(__dirname, '../static/react'), emptyOutDir: true }
+  build: { outDir: resolve(root, '../static/react'), emptyOutDir: true }
 });
