@@ -473,7 +473,7 @@ def chat():
         reply = openrouter_chat(messages, model)
         save_chat_entry(user_id, user_input, "user", model)
         save_chat_entry(user_id, reply, "assistant", model)
-        return jsonify(reply=reply, chat_count=count, chat_limit=DAILY_CHAT_LIMIT)
+        return jsonify(reply=reply, chat_count=count, chat_limit=DAILY_CHAT_LIMIT, is_premium=bool(status))
     except requests.RequestException:
         refund_chat_credit(user_id)
         app.logger.exception("OpenRouter request failed")
