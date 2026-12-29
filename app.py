@@ -237,7 +237,7 @@ def logout():
     session.clear()
     return redirect(url_for("login_page"))
 
-@app.route("/password.html")
+@app.route("/config.js")\ndef serve_config():\n    return send_from_directory(BASE_DIR, "config.js")\n\n@app.route("/password.html")
 def password_page():
     return render_template("password.html")
 
