@@ -28,6 +28,9 @@ window.send = async function () {
     const result = await response.json();
     if (pending) pending.textContent = result.reply || result.error || "I couldn't prepare a response.";
     if (response.status === 401) { window.location.assign("/login.html"); return; }
+    if (result.chat_count !== undefined && window.updateChatHeader) {
+      window.updateChatHeader({ is_premium: result.is_premium, chat_count: result.chat_count, chat_limit: result.chat_limit });
+    }
   } catch (error) {
     console.error("Chat request failed:", error);
     if (pending) pending.textContent = "Connection error. Please try again.";
