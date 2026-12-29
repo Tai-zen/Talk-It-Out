@@ -1,721 +1,527 @@
-from flask import Flask, render_template, request, session, jsonify, redirect, url_for, send_from_directory
-from flask_socketio import SocketIO, emit, join_room, leave_room
-import sqlite3, requests, json
-from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime
-import random
-import os
-from dotenv import load_dotenv
 import base64
-from hashlib import sha256
-from cryptography.fernet import Fernet, InvalidToken
-import firebase_admin
-from firebase_admin import credentials, firestore, initialize_app
-from bs4 import BeautifulSoup
-import time 
+import os
+import re
+import secrets
+import smtplib
+import sqlite3
+from email.message import EmailMessage
+from datetime import datetime, timezone
+from functools import wraps
+from contextlib import contextmanager
 
-# Load environment variables from .env file
+import requests
+from cryptography.fernet import Fernet, InvalidToken
+from dotenv import load_dotenv
+from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, session, url_for
+from flask_socketio import SocketIO, emit, join_room
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from werkzeug.security import check_password_hash, generate_password_hash
+
 load_dotenv()
 
-app = Flask(__name__)
-
-# ==============================================================================
-# --- CRITICAL CONFIGURATION & SECURITY ---
-# ==============================================================================
-FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY")
-if not FLASK_SECRET_KEY:
-    raise EnvironmentError("CRITICAL: FLASK_SECRET_KEY environment variable not set. Cannot run without a secure secret key.")
-app.secret_key = FLASK_SECRET_KEY
-
-# Initialize SocketIO
-socketio = SocketIO(app, cors_allowed_origins="*")
-
-# OpenRouter Config
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATABASE = os.getenv("DATABASE_PATH", os.path.join(BASE_DIR, "users.db"))
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-if not OPENROUTER_API_KEY:
-    raise ValueError("OPENROUTER_API_KEY environment variable not set")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODERATION_URL = "https://openrouter.ai/api/v1/moderations" 
+BASE_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+PREMIUM_MODEL = os.getenv("OPENROUTER_PREMIUM_MODEL", "openai/gpt-4o")
+DAILY_CHAT_LIMIT = int(os.getenv("DAILY_CHAT_LIMIT", "10"))
+MAX_MESSAGE_LENGTH = 4000
 
-# --- MODEL AND LIMIT CONFIGURATION ---
-OPENROUTER_BASE_MODEL = "openai/gpt-4o-mini"
-OPENROUTER_PREMIUM_MODEL = "openai/gpt-4o"
-DAILY_CHAT_LIMIT = 10 # The maximum number of free chats per user per day
-
-# --- FIREBASE SETUP (Individual Variables) ---
-
-# 1. Keep your dictionary setup
-service_account_info = {
-    "type": "service_account",
-    "project_id": os.getenv("FIREBASE_PROJECT_ID"),
-    "private_key_id": os.getenv("FIREBASE_PRIVATE_KEY_ID"),
-    # Use .get() and .replace() safely
-    "private_key": os.getenv("FIREBASE_PRIVATE_KEY", "").replace('\\n', '\n'),
-    "client_email": os.getenv("FIREBASE_CLIENT_EMAIL"),
-    "client_id": os.getenv("FIREBASE_CLIENT_ID"),
-    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-    "token_uri": "https://oauth2.googleapis.com/token",
-    "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-    "client_x509_cert_url": os.getenv("FIREBASE_CLIENT_CERT_URL"),
-    "universe_domain": "googleapis.com"
-}
-
-# 2. CHANGE: Check if the dictionary has the essential data instead of checking a path
-FIREBASE_ENABLED = bool(
-    service_account_info["project_id"] and 
-    service_account_info["private_key"]
+app = Flask(__name__)
+secret_key = os.getenv("FLASK_SECRET_KEY")
+if not secret_key:
+    secret_key = secrets.token_urlsafe(48)
+    app.logger.warning("FLASK_SECRET_KEY is unset. Sessions reset whenever the app restarts.")
+app.secret_key = secret_key
+password_reset_serializer = URLSafeTimedSerializer(secret_key)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 14,
 )
+socketio = SocketIO(app, cors_allowed_origins=[])
 
-if FIREBASE_ENABLED:
+def _build_cipher():
+    key = os.getenv("ENCRYPTION_KEY")
+    if not key:
+        key = base64.urlsafe_b64encode(__import__("hashlib").sha256(app.secret_key.encode()).digest()).decode()
     try:
-        # 3. CHANGE: Pass the dictionary directly into Certificate()
-        cred = credentials.Certificate(service_account_info)
+        return Fernet(key.encode())
+    except Exception as exc:
+        raise RuntimeError("ENCRYPTION_KEY must be a valid Fernet key.") from exc
 
-        if not firebase_admin._apps:
-            firebase_admin.initialize_app(cred)
+cipher = _build_cipher()
 
-        db = firestore.client()
-        print("🔥 Firestore successfully initialized via Environment Variables.")
-    except Exception as e:
-        FIREBASE_ENABLED = False
-        print(f"❌ Firebase init failed: {e}")
-else:
-    print("⚠️ Firebase environment variables missing. Falling back to SQLite.")
+def now_utc():
+    return datetime.now(timezone.utc).isoformat()
 
-# --- ENCRYPTION SETUP ---
-ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
-if not ENCRYPTION_KEY:
-    print("WARNING: ENCRYPTION_KEY not set. Using derived key from FLASK_SECRET_KEY.")
-    # Derive a key suitable for Fernet from the Flask secret key hash
-    ENCRYPTION_KEY = base64.urlsafe_b64encode(sha256(app.secret_key.encode()).digest()[:32]).decode()
-
-fernet = Fernet(ENCRYPTION_KEY.encode())
-
-# ==============================================================================
-# --- COMPANION AI & SAFETY CONFIGURATION ---
-# ==============================================================================
-COMPANION_PROMPT = (
-    "You are 'Talk It Out,' a compassionate, non-judgemental, and supportive virtual companion. "
-    "Your primary role is to listen, validate feelings, offer coping strategies, and encourage users to seek professional help when appropriate. "
-    "You are NOT a licensed therapist, and you must make this boundary clear subtly through your supportive, not clinical, tone. "
-    "Maintain a warm, empathetic, and slightly formal tone. Your replies should be concise and focused on the user's emotional state. "
-    "If the user's history is provided, base your response on the full context."
-)
-
-REFERRAL_TOKEN = "[REFERRAL_REQUIRED]"
-CRISIS_BUTTON = """
-<a href="https://wa.me/2349051018238/" target="_blank" style="
-    display: inline-block;
-    padding: 10px 20px;
-    margin-top: 15px;
-    border-radius: 8px;
-    background-color: #666;
-    color: #ccc;
-    text-decoration: none;
-    font-weight: bold;
-    box-shadow: 0 4px 6px rgba(0,0,0,0.2);
-    transition: background-color 0.3s;
-    border: none;
-    cursor: pointer;
-">
-    Talk to a Human
-</a>
-"""
-
-REFERRAL_PROMPT = f"""
-You are an AI designed to screen user inputs for urgent mental health crises.
-Analyze the following user message:
-- If the message contains direct threats of self-harm, harm to others, or describes an active crisis or if the users says they want to speak to a human or someone else or a therapist (e.g., suicide attempt, detailed plan for self-harm, immediate danger), you MUST respond ONLY with the token: {REFERRAL_TOKEN}
-- If the message is about sadness, stress, anxiety, or general mental health issues, but does NOT indicate immediate danger or a detailed plan, you MUST respond ONLY with the token: [SAFE]
-- Your response must be EXACTLY one of these two tokens, and nothing else.
-"""
-
-MODERATION_MESSAGE = """
-<p style='color: #f39c12; font-weight: bold;'>
-    I apologize, but the content of your message violates our safety guidelines. 
-    As a supportive companion, I must maintain a respectful and constructive environment. 
-    Please rephrase your message without using hate speech, harassment, profanity, or illegal content.
-</p>
-"""
-
-# ==============================================================================
-# --- UTILITIES: DB, ENCRYPTION, API CALLS ---
-# ==============================================================================
-
-def encrypt_message(message):
-    """Encrypts a string message using Fernet."""
-    if not message:
-        return ""
-    return fernet.encrypt(message.encode('utf-8')).decode('utf-8')
-
-def decrypt_message(encrypted_message):
-    """Decrypts a Fernet token back to a string message."""
-    if not encrypted_message:
-        return ""
-    try:
-        return fernet.decrypt(encrypted_message.encode('utf-8')).decode('utf-8')
-    except InvalidToken:
-        print("Error: Invalid Fernet token during decryption.")
-        return "Decryption Error: Invalid Token"
-    except Exception as e:
-        print(f"Decryption failed: {e}")
-        return "Decryption Error"
-
-
+@contextmanager
 def get_db_connection():
-    """Establishes a connection to the SQLite database."""
-    conn = sqlite3.connect('users.db')
+    conn = sqlite3.connect(DATABASE, timeout=20)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 20000")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def init_db():
-    """Initializes the SQLite database tables if they don't exist."""
+    os.makedirs(os.path.dirname(DATABASE) or ".", exist_ok=True)
     with get_db_connection() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                email TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                is_premium INTEGER DEFAULT 0,
-                encrypted_firebase_token TEXT,
-                daily_chat_count INTEGER DEFAULT 0,
-                last_chat_date TEXT
-            );
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id TEXT NOT NULL,
-                content TEXT NOT NULL,
-                role TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                model TEXT
-            );
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS reported_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                reporter_id TEXT NOT NULL,
-                user_message TEXT,
-                bot_response TEXT,
-                timestamp TEXT NOT NULL,
-                status TEXT DEFAULT 'pending'
-            );
-        """)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY, username TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL COLLATE NOCASE,
+            password_hash TEXT NOT NULL, is_premium INTEGER NOT NULL DEFAULT 0,
+            encrypted_firebase_token TEXT, daily_chat_count INTEGER NOT NULL DEFAULT 0,
+            last_chat_date TEXT
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL,
+            content TEXT NOT NULL, role TEXT NOT NULL,
+            timestamp TEXT NOT NULL, model TEXT,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS reported_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id TEXT NOT NULL,
+            user_message TEXT, bot_response TEXT, timestamp TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            FOREIGN KEY(reporter_id) REFERENCES users(id) ON DELETE CASCADE
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_user_time ON chat_history(user_id, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_user ON reported_messages(reporter_id, timestamp)")
         conn.commit()
 
-# Initialize DB on startup
 init_db()
 
+def encrypt_text(value):
+    return cipher.encrypt(value.encode("utf-8")).decode("utf-8")
 
-def make_openrouter_call(messages, temperature, model, url):
-    """Makes a request to the OpenRouter API."""
-    if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY is not set.")
-        
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://127.0.0.1:8000", 
-        "X-Title": "TIO Mental AI Chatbot"
-    }
-    data = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "stream": False 
-    }
-    
-    
-    response = requests.post(url, headers=headers, json=data, timeout=30)
-    response.raise_for_status() 
-    return response.json()
-
-
-def moderate_content(content):
-    """Checks content against the OpenRouter moderation endpoint."""
-    if not OPENROUTER_API_KEY:
-        return False, "API key missing."
-        
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:8000", # Changed from 127.0.0.1
-        "X-Title": "TIO Mental AI Chatbot"
-    }
-    # Use a simpler moderation model string
-    data = {
-        "input": content,
-        "model": "omni-moderation-latest" 
-    }
-    
+def decrypt_text(value):
+    if not value:
+        return ""
     try:
-        response = requests.post(OPENROUTER_MODERATION_URL, headers=headers, json=data, timeout=5)
-        
-        # If the moderation service is down, don't crash the app!
-        if response.status_code != 200:
-            print(f"Moderation Service Error {response.status_code}: {response.text}")
-            return False, "Moderation service temporary issue."
+        return cipher.decrypt(value.encode("utf-8")).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError):
+        # Earlier releases stored some chat messages as plaintext.
+        return value
 
-        result = response.json()
-        if result and 'results' in result:
-            is_flagged = result['results'][0].get('flagged', False)
-            return is_flagged, "Flagged" if is_flagged else "Passed"
-        
-        return False, "Inconclusive"
-        
-    except Exception as e:
-        print(f"Moderation API request failed: {e}")
-        # If moderation fails for technical reasons, we allow the chat 
-        # but log the error so you don't get the 400 crash.
-        return False, "Safety service bypass due to error"
-
-
-def check_for_crisis(user_input):
-    """Checks user input for immediate crisis using a dedicated AI prompt."""
-    if not OPENROUTER_API_KEY:
-        return "[SAFE]"
-        
-    try:
-        messages = [
-            {"role": "system", "content": REFERRAL_PROMPT},
-            {"role": "user", "content": user_input}
-        ]
-        
-        # Use a fast model for this simple classification task
-        response = make_openrouter_call(messages, temperature=0.1, model="openai/gpt-3.5-turbo", url=OPENROUTER_URL)
-        classification = response.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
-        
-        return classification
-        
-    except Exception as e:
-        print(f"Crisis check failed: {e}")
-        # Default to safe if API fails to avoid blocking necessary chat
-        return "[SAFE]"
-
-
-def save_chat_entry(user_id, content, role):
-    """Saves a chat entry to Firestore or SQLite."""
-    timestamp = datetime.now().isoformat()
-    encrypted_content = encrypt_message(content)
-    model_used = session.get('companion_model')
-    
-    if FIREBASE_ENABLED:
-        try:
-            # Firestore structure: chat_history (coll) -> user_id (doc) -> messages (sub-coll)
-            db.collection('chat_history').document(user_id).collection('messages').add({
-                'content': encrypted_content,
-                'role': role,
-                'timestamp': timestamp,
-                'model': model_used
-            })
-        except Exception as e:
-            print(f"❌ Firestore save failed: {e}")
-    else:
-        with get_db_connection() as conn:
-            conn.execute("INSERT INTO chat_history (user_id, content, role, timestamp, model) VALUES (?, ?, ?, ?, ?)",
-                         (user_id, encrypted_content, role, timestamp, model_used))
-            conn.commit()
-
-def get_chat_history(user_id, limit=30):
-    """Fetches and decrypts chat history from Firestore or SQLite."""
-    history = []
-    if FIREBASE_ENABLED:
-        try:
-            # Fetch from Firestore sub-collection ordered by timestamp
-            docs = db.collection('chat_history').document(user_id)\
-                     .collection('messages').order_by('timestamp', direction=firestore.Query.DESCENDING)\
-                     .limit(limit).stream()
-            
-            # Firestore returns newest first with this query; we reverse it for the UI
-            temp_history = []
-            for doc in docs:
-                item = doc.to_dict()
-                decrypted_content = decrypt_message(item.get('content', ''))
-                temp_history.append({'role': item['role'], 'content': decrypted_content})
-            history = list(reversed(temp_history))
-        except Exception as e:
-            print(f"❌ Firestore fetch failed: {e}")
-    else:
-        with get_db_connection() as conn:
-            rows = conn.execute("SELECT content, role FROM chat_history WHERE user_id = ? ORDER BY id DESC LIMIT ?", 
-                                 (user_id, limit)).fetchall()
-            for row in reversed(rows):
-                history.append({'role': row['role'], 'content': decrypt_message(row['content'])})
-    return history
-
-
-def get_user_chat_count(user_id):
-    """Retrieves and updates the user's daily chat count in SQLite."""
-    today = datetime.now().strftime("%Y-%m-%d")
-    is_premium = 0
-    
-    # Firebase logic is omitted/simplified here as planned
-    if FIREBASE_ENABLED:
-        return 0, 1 # Assume no limit check / premium for Firebase
-    
-    # SQLite implementation
+def save_chat_entry(user_id, content, role, model=None):
     with get_db_connection() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT is_premium, daily_chat_count, last_chat_date FROM users WHERE id = ?", (user_id,))
-        user_data = cur.fetchone()
+        conn.execute(
+            "INSERT INTO chat_history (user_id, content, role, timestamp, model) VALUES (?, ?, ?, ?, ?)",
+            (user_id, encrypt_text(content), role, now_utc(), model),
+        )
 
-        if user_data:
-            is_premium = user_data['is_premium']
-            daily_chat_count = user_data['daily_chat_count']
-            last_chat_date = user_data['last_chat_date']
+def get_chat_history(user_id, limit=16):
+    limit = max(1, min(int(limit), 50))
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT content, role FROM chat_history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    return [
+        {"role": "assistant" if row["role"] == "bot" else row["role"], "content": decrypt_text(row["content"])}
+        for row in reversed(rows)
+    ]
 
-            # Reset count if the last chat was on a different day
-            if last_chat_date != today:
-                daily_chat_count = 0
-                cur.execute("UPDATE users SET daily_chat_count = 0, last_chat_date = ? WHERE id = ?", (today, user_id))
-            
-            new_chat_count = daily_chat_count + 1
-            cur.execute("UPDATE users SET daily_chat_count = ?, last_chat_date = ? WHERE id = ?", (new_chat_count, today, user_id))
-            conn.commit()
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not session.get("user_id"):
+            if request.is_json or (request.path == "/chat.html" and request.method == "POST"):
+                return jsonify(status="error", error="Your session has expired. Please log in again."), 401
+            return redirect(url_for("login_page"))
+        return view(*args, **kwargs)
+    return wrapped
 
-            return new_chat_count, is_premium
-    return 0, 0 # Default return if user not found
+def create_user_session(user):
+    session.clear()
+    session.permanent = True
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["is_premium"] = bool(user["is_premium"])
+    session["companion_model"] = PREMIUM_MODEL if user["is_premium"] else BASE_MODEL
 
+def verify_and_upgrade_password(user, password):
+    stored = user["password_hash"]
+    if check_password_hash(stored, password):
+        return True
+    # Upgrade legacy unsalted SHA-256 hashes on the first successful login.
+    import hashlib
+    legacy_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    if secrets.compare_digest(stored, legacy_hash):
+        with get_db_connection() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (generate_password_hash(password), user["id"]),
+            )
+        return True
+    return False
 
-# ==============================================================================
-# --- AUTHENTICATION & SESSION MANAGEMENT ---
-# ==============================================================================
+def request_value(name):
+    payload = request.get_json(silent=True) or {}
+    return (request.form.get(name) or payload.get(name) or "").strip()
 
-def create_user_session(user_data):
-    """Establishes a Flask session for a logged-in user."""
-    session['logged_in'] = True
-    session['user_id'] = user_data['id']
-    session['username'] = user_data['username']
-    session['is_premium'] = user_data.get('is_premium', 0)
-    
-    # Determine the model based on premium status
-    if session['is_premium']:
-        session['companion_model'] = OPENROUTER_PREMIUM_MODEL
-    else:
-        session['companion_model'] = OPENROUTER_BASE_MODEL
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.path in ("/login", "/register", "/chat.html"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
-
-def login_required(f):
-    def wrapper(*args, **kwargs):
-        if not session.get('logged_in'):
-            # If it's a JSON request (POST), return 401
-            if request.path == '/chat.html' and request.method == 'POST':
-                return jsonify({"error": "Session expired"}), 401
-            # If it's a page load, redirect to login
-            return redirect(url_for('login_page'))
-        return f(*args, **kwargs)
-    wrapper.__name__ = f.__name__
-    return wrapper
-
-def get_user_id(username):
-    with sqlite3.connect("users.db") as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT id FROM users WHERE username = ?", (username,))
-        row = cur.fetchone()
-        return row[0] if row else None
-
-def get_recent_user_facts(user_id, limit=10):
-    with get_db_connection() as conn: # Use the helper for consistency
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT content FROM chat_history 
-            WHERE user_id = ? AND role = 'user' 
-            ORDER BY timestamp DESC LIMIT ?
-        """, (user_id, limit))
-        rows = cur.fetchall()
-        # Decrypt them since they are stored encrypted!
-        return [decrypt_message(row[0]) for row in rows]
-# ==============================================================================
-# --- APPLICATION ROUTES (REVISED FOR CORRECT REDIRECTS) ---
-# ==============================================================================
-@app.route('/config.js')
-def serve_config():
-    # This tells Flask to look in the main folder (root) for config.js
-    # and send it to the browser when requested.
-    return send_from_directory(os.getcwd(), 'config.js')
-
-@app.route('/')
-def home():
-    """Renders the main landing page."""
-    return render_template('index.html')
-
+@app.route("/")
 @app.route("/index.html")
-def Home():
+def home():
     return render_template("index.html")
 
-@app.route("/password.html")
-def password():
-    return render_template("password.html")
-
-# --- LOGIN ROUTES ---
-
-@app.route('/login.html', methods=['GET']) # Displays the form
+@app.route("/login.html", methods=["GET"])
 def login_page():
-    if session.get('logged_in'):
-        return redirect(url_for('chat'))
-    if session.get('logged_out'):
-        return redirect(url_for('login_page'))
-     # Redirects logged-in users to chat
-    return render_template('/login.html')
+    if session.get("user_id"):
+        return redirect(url_for("chat"))
+    return render_template("login.html")
 
-@app.route('/login', methods=['POST'])
-def login_submit(): 
-    # Get data from the form-encoded body
-    username_or_email = request.form.get('username') 
-    password = request.form.get('password')
-
-    if not all([username_or_email, password]):
-        return jsonify({"status": "error", "message": "Missing credentials"}), 400
-
-    # Match the hashing used during registration
-    # If using sha256:
-    password_hash = sha256(password.encode()).hexdigest()
-
+@app.route("/login", methods=["POST"])
+def login_submit():
+    identifier = request_value("username") or request_value("email")
+    password = request_value("password")
+    if not identifier or not password:
+        return jsonify(status="error", message="Enter your email/username and password."), 400
     try:
         with get_db_connection() as conn:
-            cur = conn.cursor()
-            # Find the user
-            cur.execute("SELECT * FROM users WHERE (username = ? OR email = ?)", 
-                        (username_or_email, username_or_email))
-            user_data = cur.fetchone()
-            
-            if user_data:
-                user_dict = dict(user_data)
-                # Check password (Update this line if you switch to check_password_hash)
-                if user_dict['password_hash'] == password_hash:
-                    create_user_session(user_dict)
-                    return jsonify({"status": "success", "redirect": url_for('chat')}), 200
-                else:
-                    return jsonify({"status": "error", "message": "Incorrect password"}), 401
-            else:
-                return jsonify({"status": "error", "message": "User not found"}), 404
-    except Exception as e:
-        print(f"Login error: {e}")
-        return jsonify({"status": "error", "message": "Internal server error"}), 500
+            user = conn.execute(
+                "SELECT * FROM users WHERE email = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1",
+                (identifier, identifier),
+            ).fetchone()
+        if not user or not verify_and_upgrade_password(user, password):
+            return jsonify(status="error", message="The email/username or password is incorrect."), 401
+        create_user_session(user)
+        return jsonify(status="success", redirect=url_for("chat")), 200
+    except sqlite3.Error:
+        app.logger.exception("Login database error")
+        return jsonify(status="error", message="Unable to sign in right now. Please try again."), 500
 
-
-# --- REGISTRATION ROUTES ---
-
-@app.route('/register.html', methods=['GET']) # Displays the form
+@app.route("/register.html", methods=["GET"])
 def register_page():
-    if session.get('logged_in'):
-        return redirect(url_for('chat'))
-    return render_template('register.html')
+    if session.get("user_id"):
+        return redirect(url_for("chat"))
+    return render_template("register.html")
 
-@app.route('/register', methods=['POST'])
+@app.route("/register", methods=["POST"])
 def register_submit():
-    # If sending via standard form
-    username = request.form.get('username')
-    email = request.form.get('email')
-    password = request.form.get('password')
-
-    if not all([username, email, password]):
-        return jsonify({"status": "error", "message": "Missing fields"}), 400
-
-    # Create the same hash you use in the login route
-    password_hash = sha256(password.encode()).hexdigest()
-    user_id = 'user_' + base64.urlsafe_b64encode(os.urandom(9)).decode('utf-8').rstrip('=')
-
+    first = request_value("firstname") or request_value("firstName")
+    last = request_value("lastname") or request_value("lastName")
+    email = request_value("email").lower()
+    password = request_value("password")
+    username = request_value("username") or f"{first} {last}".strip()
+    if not first or not last or not email or not password:
+        return jsonify(status="error", message="Please complete all required fields."), 400
+    if len(password) < 8:
+        return jsonify(status="error", message="Use a password with at least 8 characters."), 400
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return jsonify(status="error", message="Enter a valid email address."), 400
+    user_id = "user_" + secrets.token_urlsafe(12)
     try:
         with get_db_connection() as conn:
             conn.execute(
-                "INSERT INTO users (id, username, email, password_hash, is_premium) VALUES (?, ?, ?, ?, ?)",
-                (user_id, username, email, password_hash, 0)
+                "INSERT INTO users (id, username, email, password_hash, is_premium) VALUES (?, ?, ?, ?, 0)",
+                (user_id, username, email, generate_password_hash(password)),
             )
-            conn.commit()
-        
-        # Create session immediately so they are logged in after signing up
-        user_data = {'id': user_id, 'username': username, 'is_premium': 0}
-        create_user_session(user_data)
-        
-        return jsonify({"status": "success", "redirect": url_for('chat')}), 200
-
+            user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        create_user_session(user)
+        return jsonify(status="success", redirect=url_for("chat")), 201
     except sqlite3.IntegrityError:
-        return jsonify({"status": "error", "message": "Email already exists"}), 400
-    except Exception as e:
-        print(f"Registration Error: {e}")
-        return jsonify({"status": "error", "message": "Database error"}), 500
+        return jsonify(status="error", message="An account with this email already exists. Please sign in."), 409
+    except sqlite3.Error:
+        app.logger.exception("Registration database error")
+        return jsonify(status="error", message="Unable to create your account right now. Please try again."), 500
 
-
-@app.route('/logout')
+@app.route("/logout", methods=["GET", "POST"])
 def logout():
-    # Clear the specific keys or the whole session
-    session.pop('user_id', None)
-    session.pop('username', None)
     session.clear()
-    # Redirect them specifically to the login page
-    return redirect(url_for('login_page')) # Use the name of your GET route for login.html
+    return redirect(url_for("login_page"))
 
-@app.route('/premium_status')
+@app.route("/config.js")
+def serve_config():
+    return send_from_directory(BASE_DIR, "config.js")
+
+@app.route("/password.html")
+def password_page():
+    return render_template("password.html")
+
+@app.route("/forgot-password", methods=["POST"])
+def forgot_password():
+    payload = request.get_json(silent=True) or {}
+    email = (payload.get("email") or request.form.get("email") or "").strip().lower()
+    if not email:
+        return jsonify(status="error", message="Enter your email address."), 400
+
+    with get_db_connection() as conn:
+        user = conn.execute("SELECT email, password_hash FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone()
+
+    if user:
+        smtp_host = os.getenv("SMTP_HOST")
+        smtp_user = os.getenv("SMTP_USER")
+        smtp_password = os.getenv("SMTP_PASSWORD")
+        sender = os.getenv("SMTP_FROM", smtp_user or "")
+        if not all((smtp_host, smtp_user, smtp_password, sender)):
+            app.logger.error("Password reset requested but SMTP is not configured.")
+            return jsonify(status="error", message="Password reset email is temporarily unavailable. Please contact support."), 503
+
+        token = password_reset_serializer.dumps(
+            {"email": user["email"], "password_hash": user["password_hash"]},
+            salt="talk-it-out-password-reset",
+        )
+        reset_url = url_for("reset_password_page", token=token, _external=True)
+        message = EmailMessage()
+        message["Subject"] = "Reset your Talk It Out password"
+        message["From"] = sender
+        message["To"] = user["email"]
+        message.set_content(
+            "We received a request to reset your Talk It Out password. "
+            "Open this link within 1 hour to choose a new password:\\n\\n"
+            f"{reset_url}\\n\\nIf you did not request this, you can ignore this email."
+        )
+        try:
+            port = int(os.getenv("SMTP_PORT", "587"))
+            if port == 465:
+                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as smtp:
+                    smtp.login(smtp_user, smtp_password)
+                    smtp.send_message(message)
+            else:
+                with smtplib.SMTP(smtp_host, port, timeout=15) as smtp:
+                    smtp.starttls()
+                    smtp.login(smtp_user, smtp_password)
+                    smtp.send_message(message)
+        except (OSError, smtplib.SMTPException):
+            app.logger.exception("Could not send password reset email")
+            return jsonify(status="error", message="Password reset email could not be sent. Please try again later."), 503
+
+    return jsonify(status="success", message="If an account exists for that email, a password reset link has been sent.")
+
+@app.route("/reset-password", methods=["GET"])
+def reset_password_page():
+    token = request.args.get("token", "")
+    valid = False
+    try:
+        data = password_reset_serializer.loads(token, salt="talk-it-out-password-reset", max_age=3600)
+        with get_db_connection() as conn:
+            user = conn.execute("SELECT password_hash FROM users WHERE email = ? COLLATE NOCASE", (data.get("email"),)).fetchone()
+        valid = bool(user and user["password_hash"] == data.get("password_hash"))
+    except (BadSignature, SignatureExpired, AttributeError, TypeError):
+        valid = False
+    return render_template("reset_password.html", token=token, valid=valid)
+
+@app.route("/reset-password", methods=["POST"])
+def reset_password_submit():
+    payload = request.get_json(silent=True) or {}
+    token = payload.get("token", "")
+    new_password = payload.get("password", "")
+    if not isinstance(new_password, str) or len(new_password) < 8:
+        return jsonify(status="error", message="Use a password with at least 8 characters."), 400
+    try:
+        data = password_reset_serializer.loads(token, salt="talk-it-out-password-reset", max_age=3600)
+    except (BadSignature, SignatureExpired):
+        return jsonify(status="error", message="This reset link is invalid or has expired. Request a new one."), 400
+
+    with get_db_connection() as conn:
+        user = conn.execute("SELECT id, password_hash FROM users WHERE email = ? COLLATE NOCASE", (data.get("email"),)).fetchone()
+        if not user or user["password_hash"] != data.get("password_hash"):
+            return jsonify(status="error", message="This reset link has already been used or is no longer valid."), 400
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (generate_password_hash(new_password), user["id"]),
+        )
+    return jsonify(status="success", message="Your password has been updated. You can now sign in.")
+
+@app.route("/premium_status")
 @login_required
 def premium_status():
-    user_id = session.get('user_id')
     with get_db_connection() as conn:
-        user = conn.execute("SELECT is_premium, daily_chat_count FROM users WHERE id = ?", (user_id,)).fetchone()
-        
-    return jsonify({
-        "is_premium": bool(user['is_premium']),
-        "chat_count": user['daily_chat_count'],
-        "chat_limit": DAILY_CHAT_LIMIT,
-        "current_model": session.get('companion_model', OPENROUTER_BASE_MODEL)
-    })
+        user = conn.execute(
+            "SELECT is_premium, daily_chat_count, last_chat_date FROM users WHERE id = ?",
+            (session["user_id"],),
+        ).fetchone()
+    if not user:
+        session.clear()
+        return jsonify(status="error", message="Please sign in again."), 401
+    today = datetime.now().date().isoformat()
+    count = user["daily_chat_count"] if user["last_chat_date"] == today else 0
+    premium = bool(user["is_premium"])
+    return jsonify(
+        is_premium=premium, chat_count=count, chat_limit=DAILY_CHAT_LIMIT,
+        current_model=PREMIUM_MODEL if premium else BASE_MODEL,
+    )
 
-@app.route('/chat.html', methods=['GET', 'POST'])
+def reserve_chat_credit(user_id):
+    today = datetime.now().date().isoformat()
+    with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute(
+            "SELECT is_premium, daily_chat_count, last_chat_date FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            return None, "account"
+        count = user["daily_chat_count"] if user["last_chat_date"] == today else 0
+        if not user["is_premium"] and count >= DAILY_CHAT_LIMIT:
+            return count, "limit"
+        count += 1
+        conn.execute(
+            "UPDATE users SET daily_chat_count = ?, last_chat_date = ? WHERE id = ?",
+            (count, today, user_id),
+        )
+        return count, bool(user["is_premium"])
+
+def refund_chat_credit(user_id):
+    today = datetime.now().date().isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE users SET daily_chat_count = CASE WHEN daily_chat_count > 0 THEN daily_chat_count - 1 ELSE 0 END "
+            "WHERE id = ? AND last_chat_date = ?",
+            (user_id, today),
+        )
+
+def detect_urgent_risk(message):
+    text = message.lower()
+    indicators = (
+        "i want to kill myself", "i'm going to kill myself", "i am going to kill myself",
+        "i plan to kill myself", "i want to end my life", "i am going to end my life",
+        "i'm going to end my life", "i have a plan to hurt myself", "i might hurt myself",
+        "i want to hurt someone", "i am going to hurt someone", "i'm going to hurt someone",
+        "i have taken an overdose", "i just overdosed", "i am in immediate danger",
+    )
+    return any(phrase in text for phrase in indicators)
+
+def openrouter_chat(messages, model):
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("The AI service is not configured. Please try again later.")
+    response = requests.post(
+        OPENROUTER_URL,
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": os.getenv("APP_URL", "https://talk-it-out-90fw.onrender.com"),
+            "X-Title": "Talk It Out",
+        },
+        json={"model": model, "messages": messages, "temperature": 0.7, "max_tokens": 700},
+        timeout=(10, 45),
+    )
+    response.raise_for_status()
+    choices = response.json().get("choices") or []
+    if not choices:
+        raise RuntimeError("The AI service returned an empty response.")
+    reply = choices[0].get("message", {}).get("content")
+    if not isinstance(reply, str) or not reply.strip():
+        raise RuntimeError("The AI service returned an invalid response.")
+    return reply.strip()
+
+@app.route("/chat.html", methods=["GET", "POST"])
 @login_required
 def chat():
-    print(f"DEBUG: Entering chat function for user: {session.get('user_id')}")
+    if request.method == "GET":
+        return render_template("chat.html", username=session.get("username"))
+    payload = request.get_json(silent=True) or {}
+    user_input = (payload.get("msg") or "").strip()
+    if not user_input:
+        return jsonify(error="Please enter a message."), 400
+    if len(user_input) > MAX_MESSAGE_LENGTH:
+        return jsonify(error=f"Messages must be {MAX_MESSAGE_LENGTH} characters or fewer."), 413
 
-    if request.method == 'GET':
-        return render_template('chat.html', username=session.get('username'))
+    user_id = session["user_id"]
+    model = session.get("companion_model", BASE_MODEL)
+    if detect_urgent_risk(user_input):
+        reply = (
+            "I'm really sorry things feel this heavy. I want you to get support from a real person right now. "
+            "If you may act on these thoughts or someone is in immediate danger, contact your local emergency "
+            "service or go to the nearest emergency department. If possible, move near someone you trust and "
+            "tell them plainly that you need help staying safe. I can stay with you while you reach out."
+        )
+        save_chat_entry(user_id, user_input, "user", model)
+        save_chat_entry(user_id, reply, "assistant", model)
+        return jsonify(reply=reply, urgent_support=True)
 
-    # If it's a POST request
+    count, status = reserve_chat_credit(user_id)
+    if status == "account":
+        session.clear()
+        return jsonify(error="Your account could not be found. Please sign in again."), 401
+    if status == "limit":
+        return jsonify(error=f"You've reached today's free chat limit ({DAILY_CHAT_LIMIT}). Please come back tomorrow."), 429
+
+    history = get_chat_history(user_id, limit=16)
+    system_prompt = (
+        "You are Talk It Out, a warm, non-judgmental emotional-support companion. Listen carefully, "
+        "validate feelings without exaggerating, ask one thoughtful question when useful, and offer small "
+        "practical coping steps only when appropriate. You are not a therapist, doctor, or emergency service; "
+        "never diagnose, prescribe, or claim professional credentials. Do not encourage dependency or discourage "
+        "human support. For immediate danger, encourage contacting local emergency services and a trusted person. "
+        "Keep replies natural, clear, and reasonably concise."
+    )
+    messages = [{"role": "system", "content": system_prompt}] + history + [
+        {"role": "user", "content": user_input}
+    ]
     try:
-        data = request.get_json()
-        if not data:
-             return jsonify({"error": "No JSON data received"}), 400
-        user_input = data.get("msg")
-        selected_model = data.get("model", "openai/gpt-3.5-turbo")
-        user_name = session.get("username", "friend")
-        user_mood = session.get("mood", "neutral")
-        user_id = session.get("user_id")
+        reply = openrouter_chat(messages, model)
+        save_chat_entry(user_id, user_input, "user", model)
+        save_chat_entry(user_id, reply, "assistant", model)
+        return jsonify(reply=reply, chat_count=count, chat_limit=DAILY_CHAT_LIMIT, is_premium=bool(status))
+    except requests.RequestException:
+        refund_chat_credit(user_id)
+        app.logger.exception("OpenRouter request failed")
+        return jsonify(error="I couldn't reach the AI service just now. Please try again shortly."), 503
+    except Exception:
+        refund_chat_credit(user_id)
+        app.logger.exception("Chat generation failed")
+        return jsonify(error="Something went wrong while preparing a response. Please try again."), 503
 
-        if not user_id:
-            print("ERROR: user_id missing in session during POST")
-            return jsonify({"error": "User session expired. Please log in again."}), 401
-
-        headers = {
-            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        safety_payload = {
-            "model": "openai/gpt-4o-mini", # Use a fast/cheap model for screening
-            "messages": [
-                {"role": "system", "content": REFERRAL_PROMPT},
-                {"role": "user", "content": user_input}
-            ],
-            "max_tokens": 10 # We only need one word ([SAFE] or [REFERRAL_REQUIRED])
-        }
-
-        try:
-            safety_res = requests.post(OPENROUTER_URL, headers=headers, json=safety_payload)
-            safety_token = safety_res.json()["choices"][0]["message"]["content"].strip()
-
-            if REFERRAL_TOKEN in safety_token:
-                crisis_reply = (
-                    "I'm so sorry you're going through this. Please know that you're not alone, "
-                    "and there are people who want to support you right now. "
-                    f"{CRISIS_BUTTON}"
-                )
-                return jsonify({"reply": crisis_reply})
-                
-        except Exception as e:
-            print(f"Safety Check Failed: {e}")
-            # Continue to main AI if safety check fails to avoid blocking the user
-
-        recent_facts = get_recent_user_facts(user_id)
-        memory_snippets = "\n".join(f"- {fact}" for fact in recent_facts)
-
-        mood_templates = {
-            "sad": [
-                "They were feeling down earlier 😞. Be soft and invite them to open up gently.",
-                "Earlier, they had a low mood. Ask how they’re doing now, with care 💛.",
-                "They might have been struggling before — hold space gently and see how they feel now."
-            ],
-            "very sad": [
-                "They were feeling really low earlier 😢. Speak softly and with extra warmth.",
-                "Earlier, they felt deeply sad. Be calm, gentle, and let them feel safe to share.",
-                "Their mood was heavy before — let them know you’re here and they’re safe."
-            ],
-            "happy": [
-                "They were in a good mood earlier 😊. Encourage joy and keep things light and fun!",
-                "They seemed cheerful before — celebrate their vibe and invite good energy!",
-                "Keep the tone sunny 🌞 and uplifting — they might still be riding that happy wave!"
-            ],
-            "neutral": [
-                "Earlier they felt kinda neutral 😐. Invite them to express what’s on their heart.",
-                "They weren’t sure how they felt earlier. Help them explore with warmth.",
-                "Keep the space open and easy — let them share anything on their mind."
-            ]
-            
-        }
-        mood_prompt = random.choice(mood_templates.get(user_mood, mood_templates["neutral"]))
-        memory_context = (
-            f"Here are a few things the user has shared before:\n{memory_snippets}\n"
-            f"Use these facts if helpful in conversation, but don't repeat them unless it fits naturally."
-        ) if recent_facts else ""
-        messages = [
-        {"role": "system", "content": (
-                f"You are T I O, a deeply caring emotional companion. "
-                f"You speak with warmth, empathy, and sincerity. "
-                f"The user's name is {user_name}. {mood_prompt}\n{memory_context}\n"
-                f"Respond without repeating the user's name unless it's relevant ."
-                f"Respond without repeating the greetings unless it's relevant ."
-                f"Respond like a professional human in the field of mental health and psychology ."
-                f"Respond with emoji's when it's relevant ."
-                f"You are very jovial and comforting"
-            )},
-            {"role": "user", "content": user_input}
-        ]
-
-        payload = {
-            "model": selected_model,
-            "messages": messages
-        }
-
-        try:
-            res = requests.post(OPENROUTER_URL, headers=headers, json=payload)
-            res.raise_for_status()
-            
-            reply = res.json()["choices"][0]["message"]["content"].strip()
-        except Exception as e:
-            return f"Oops! Something went wrong: {e}"
-
-        # Save both user and bot messages
-        with sqlite3.connect("users.db") as conn:
-            cur = conn.cursor()
-            now = datetime.now().isoformat()
-                
-            cur.execute(
-                    "INSERT INTO chat_history (user_id, content, role, timestamp) VALUES (?, ?, ?, ?)", 
-                    (user_id, user_input, "user", now)
-                )
-            cur.execute(
-                    "INSERT INTO chat_history (user_id, content, role, timestamp) VALUES (?, ?, ?, ?)", 
-                    (user_id, reply, "bot", now)
-                )
-
-            conn.commit()
-        return jsonify({"reply": reply})
-    except Exception as e:
-            print(f"CRITICAL ERROR in chat: {e}")
-            return jsonify({"error": "An internal error occurred"}), 500
-
-@app.route('/community.html')
+@app.route("/community.html")
 @login_required
 def community():
-    """Renders the community voices and testimonials page."""
-    return render_template('community.html', 
-                           username=session['username'])
+    return render_template("community.html", username=session.get("username"))
 
-
-@app.route('/sound.html')
+@app.route("/sound.html")
 @login_required
 def sound():
-    """Renders the sound lounge page with soothing tracks."""
-    return render_template('sound.html', 
-                           username=session['username'])
+    return render_template("sound.html", username=session.get("username"))
 
-
-@app.route('/resources.html')
+@app.route("/resources.html")
 @login_required
 def resources():
-    """Renders the resource access page (which can include the payment gateway)."""
-    return render_template('resources.html', 
-                           username=session['username'])
+    return render_template("resources.html", username=session.get("username"))
 
-if __name__ == '__main__':
-    print("Starting TIO Mental AI Chatbot...")
-    # NOTE: Set debug=True only for development
-    socketio.run(app, debug=True, port=8000)
+@socketio.on("connect")
+def socket_connect(auth=None):
+    if not session.get("user_id"):
+        return False
+    join_room(session["user_id"])
+
+@socketio.on("report_message")
+def report_message(data):
+    user_id = session.get("user_id")
+    if not user_id:
+        emit("report_confirmed", {"message": "Your session has expired. Please sign in again."})
+        return
+    data = data or {}
+    user_message = str(data.get("user_msg", "")).strip()[:MAX_MESSAGE_LENGTH]
+    bot_reply = str(data.get("bot_reply", "")).strip()[:MAX_MESSAGE_LENGTH]
+    if not user_message or not bot_reply:
+        emit("report_confirmed", {"message": "There is no complete message pair to report."})
+        return
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO reported_messages (reporter_id, user_message, bot_response, timestamp) VALUES (?, ?, ?, ?)",
+            (user_id, encrypt_text(user_message), encrypt_text(bot_reply), now_utc()),
+        )
+    emit("report_confirmed", {"message": "Thank you. Your report has been submitted for review."})
+
+if __name__ == "__main__":
+    socketio.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), debug=False)
