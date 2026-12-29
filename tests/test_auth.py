@@ -95,6 +95,11 @@ class AuthenticationTests(unittest.TestCase):
         })
         self.assertEqual(login.status_code, 200)
 
+    def test_premium_status_requires_session_with_json_response(self):
+        response = self.client.get("/premium_status")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json["status"], "error")
+
     def test_chat_requires_authentication(self):
         response = self.client.post("/chat.html", json={"msg": "Hello"})
         self.assertEqual(response.status_code, 401)
