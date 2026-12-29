@@ -256,7 +256,7 @@ def serve_config():
 
 @app.route("/password.html")
 def password_page():
-    return render_template("password.html")
+    return send_from_directory(os.path.join(BASE_DIR, "static", "react"), "index.html")
 
 @app.route("/forgot-password", methods=["POST"])
 def forgot_password():
